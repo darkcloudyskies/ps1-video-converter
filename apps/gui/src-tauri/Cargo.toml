@@ -22,3 +22,24 @@ psx-adpcm = { path = "../../../crates/psx-adpcm" }
 psx-enhance = { path = "../../../crates/psx-enhance" }
 psx-index = { path = "../../../crates/psx-index" }
 psx-export = { path = "../../../crates/psx-export" }
+
+[profile.dev.package.psx-disc]
+opt-level = 3
+
+[profile.dev.package.psx-mdec]
+opt-level = 3
+
+[profile.dev.package.psx-adpcm]
+opt-level = 3
+
+[profile.dev.package.psx-enhance]
+opt-level = 3
+
+[profile.dev.package.psx-index]
+opt-level = 3
+
+[profile.dev.package.psx-export]
+opt-level = 3
+
+[profile.dev.package.rubato]
+opt-level = 3

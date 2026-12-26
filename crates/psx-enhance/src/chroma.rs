@@ -1,4 +1,30 @@
 use psx_mdec::YCbCrFrame;
+use std::sync::OnceLock;
+
+const INV_2_SIGMA_S2: f32 = 1.0 / (2.0 * 0.85 * 0.85);
+const INV_2_SIGMA_R2: f32 = 1.0 / (2.0 * 14.0 * 14.0);
+
+fn spatial_1d_lut() -> &'static [[f32; 4]; 2] {
+    static LUT: OnceLock<[[f32; 4]; 2]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let even = [1.75f32, 0.75, -0.25, -1.25].map(|d| (-d * d * INV_2_SIGMA_S2).exp());
+        let odd = [1.25f32, 0.25, -0.75, -1.75].map(|d| (-d * d * INV_2_SIGMA_S2).exp());
+        [even, odd]
+    })
+}
+
+fn range_lut() -> &'static [f32; 1025] {
+    static LUT: OnceLock<[f32; 1025]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 1025];
+        for (i, slot) in t.iter_mut().enumerate().take(1024) {
+            let d = i as f32 * 0.25;
+            *slot = (-d * d * INV_2_SIGMA_R2).exp();
+        }
+        t[1024] = 0.0;
+        t
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChromaUpsampleMode {
@@ -52,41 +78,91 @@ pub fn upsample_chroma(src: &YCbCrFrame, mode: ChromaUpsampleMode) -> YCbCr444Fr
         None
     };
 
-    for py in 0..h {
-        let cy_f = (py as f32 + 0.5) * 0.5 - 0.5;
-        for px in 0..w {
-            let cx_f = (px as f32 + 0.5) * 0.5 - 0.5;
-            let idx = py * w + px;
-            match mode {
-                ChromaUpsampleMode::Nearest => {
-                    let cx = (px / 2).min(c_w - 1);
-                    let cy = (py / 2).min(c_h - 1);
-                    cb[idx] = src.cb[cy * c_stride + cx];
-                    cr[idx] = src.cr[cy * c_stride + cx];
+    if mode == ChromaUpsampleMode::LumaGuided {
+        let yl = y_low.as_deref().unwrap();
+        let sp = spatial_1d_lut();
+        let r_lut = range_lut();
+        let c_w_max = c_w as isize - 1;
+        let c_h_max = c_h as isize - 1;
+
+        for py in 0..h {
+            let y_base = (py as isize >> 1) - (1 - (py as isize & 1));
+            let wy = sp[py & 1];
+            let sy = [
+                (y_base - 1).clamp(0, c_h_max) as usize,
+                y_base.clamp(0, c_h_max) as usize,
+                (y_base + 1).clamp(0, c_h_max) as usize,
+                (y_base + 2).clamp(0, c_h_max) as usize,
+            ];
+            let cy_f = (py as f32 + 0.5) * 0.5 - 0.5;
+            let row_px = py * w;
+
+            for px in 0..w {
+                let x_base = (px as isize >> 1) - (1 - (px as isize & 1));
+                let wx = sp[px & 1];
+                let sx = [
+                    (x_base - 1).clamp(0, c_w_max) as usize,
+                    x_base.clamp(0, c_w_max) as usize,
+                    (x_base + 1).clamp(0, c_w_max) as usize,
+                    (x_base + 2).clamp(0, c_w_max) as usize,
+                ];
+                let idx = row_px + px;
+                let y_guide = y[idx];
+
+                let mut b_sum = 0.0f32;
+                let mut r_sum = 0.0f32;
+                let mut w_sum = 0.0f32;
+                for j in 0..4 {
+                    let c_row = sy[j] * c_stride;
+                    let yl_row = sy[j] * c_w;
+                    let wy_j = wy[j];
+                    for i in 0..4 {
+                        let dy_luma = (y_guide - yl[yl_row + sx[i]]).abs();
+                        let f = (dy_luma * 4.0).min(1023.9375);
+                        let r_idx = f as usize;
+                        let frac = f - r_idx as f32;
+                        let r0 = r_lut[r_idx];
+                        let r_w = r0 + (r_lut[r_idx + 1] - r0) * frac;
+                        let wt = (wy_j * wx[i]) * r_w;
+                        let ci = c_row + sx[i];
+                        b_sum += src.cb[ci] * wt;
+                        r_sum += src.cr[ci] * wt;
+                        w_sum += wt;
+                    }
                 }
-                ChromaUpsampleMode::Bilinear => {
-                    cb[idx] = sample_bilinear(&src.cb, c_stride, c_w, c_h, cx_f, cy_f);
-                    cr[idx] = sample_bilinear(&src.cr, c_stride, c_w, c_h, cx_f, cy_f);
-                }
-                ChromaUpsampleMode::Bicubic => {
+
+                if w_sum > 1e-6 {
+                    cb[idx] = b_sum / w_sum;
+                    cr[idx] = r_sum / w_sum;
+                } else {
+                    let cx_f = (px as f32 + 0.5) * 0.5 - 0.5;
                     cb[idx] = sample_bicubic(&src.cb, c_stride, c_w, c_h, cx_f, cy_f);
                     cr[idx] = sample_bicubic(&src.cr, c_stride, c_w, c_h, cx_f, cy_f);
                 }
-                ChromaUpsampleMode::LumaGuided => {
-                    let yl = y_low.as_deref().unwrap();
-                    let (b_val, r_val) = sample_joint_bilateral(
-                        &src.cb,
-                        &src.cr,
-                        yl,
-                        c_stride,
-                        c_w,
-                        c_h,
-                        cx_f,
-                        cy_f,
-                        y[idx],
-                    );
-                    cb[idx] = b_val;
-                    cr[idx] = r_val;
+            }
+        }
+    } else {
+        for py in 0..h {
+            let cy_f = (py as f32 + 0.5) * 0.5 - 0.5;
+            for px in 0..w {
+                let cx_f = (px as f32 + 0.5) * 0.5 - 0.5;
+                let idx = py * w + px;
+                match mode {
+                    ChromaUpsampleMode::Nearest => {
+                        let cx = (px / 2).min(c_w - 1);
+                        let cy = (py / 2).min(c_h - 1);
+                        cb[idx] = src.cb[cy * c_stride + cx];
+                        cr[idx] = src.cr[cy * c_stride + cx];
+                    }
+                    ChromaUpsampleMode::Bilinear => {
+                        cb[idx] = sample_bilinear(&src.cb, c_stride, c_w, c_h, cx_f, cy_f);
+                        cr[idx] = sample_bilinear(&src.cr, c_stride, c_w, c_h, cx_f, cy_f);
+                    }
+                    ChromaUpsampleMode::Bicubic => {
+                        cb[idx] = sample_bicubic(&src.cb, c_stride, c_w, c_h, cx_f, cy_f);
+                        cr[idx] = sample_bicubic(&src.cr, c_stride, c_w, c_h, cx_f, cy_f);
+                    }
+                    ChromaUpsampleMode::LumaGuided => unreachable!(),
                 }
             }
         }
@@ -150,6 +226,7 @@ fn sample_bicubic(plane: &[f32], stride: usize, w: usize, h: usize, xf: f32, yf:
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn sample_joint_bilateral(
     cb: &[f32],
@@ -162,9 +239,6 @@ fn sample_joint_bilateral(
     yf: f32,
     y_guide: f32,
 ) -> (f32, f32) {
-    const INV_2_SIGMA_S2: f32 = 1.0 / (2.0 * 0.85 * 0.85);
-    const INV_2_SIGMA_R2: f32 = 1.0 / (2.0 * 14.0 * 14.0);
-
     let x_base = xf.floor() as isize;
     let y_base = yf.floor() as isize;
     let mut b_sum = 0.0f32;
@@ -200,6 +274,66 @@ fn sample_joint_bilateral(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn luma_guided_lut_matches_exact_exp() {
+        let w = 32;
+        let h = 32;
+        let cw = 16;
+        let ch = 16;
+        let mut y = vec![0.0f32; w * h];
+        let mut cb = vec![0.0f32; cw * ch];
+        let mut cr = vec![0.0f32; cw * ch];
+        for py in 0..h {
+            for px in 0..w {
+                y[py * w + px] = ((px as f32 * 0.37).sin() * 60.0
+                    + (py as f32 * 0.29).cos() * 55.0
+                    + 128.0)
+                    .clamp(0.0, 255.0);
+            }
+        }
+        for cy in 0..ch {
+            for cx in 0..cw {
+                cb[cy * cw + cx] = ((cx * 7 + cy * 3) as f32 * 0.4).sin() * 90.0;
+                cr[cy * cw + cx] = ((cx * 5 + cy * 11) as f32 * 0.35).cos() * 90.0;
+            }
+        }
+        let mut y_low = vec![0.0f32; cw * ch];
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let sy = cy * 2;
+                let sx = cx * 2;
+                y_low[cy * cw + cx] = 0.25
+                    * (y[sy * w + sx]
+                        + y[sy * w + sx + 1]
+                        + y[(sy + 1) * w + sx]
+                        + y[(sy + 1) * w + sx + 1]);
+            }
+        }
+        let src = YCbCrFrame {
+            width: w,
+            height: h,
+            mb_width: 2,
+            mb_height: 2,
+            y: y.clone(),
+            cb: cb.clone(),
+            cr: cr.clone(),
+        };
+        let fast = upsample_chroma(&src, ChromaUpsampleMode::LumaGuided);
+
+        let mut max_diff = 0.0f32;
+        for py in 0..h {
+            let cy_f = (py as f32 + 0.5) * 0.5 - 0.5;
+            for px in 0..w {
+                let cx_f = (px as f32 + 0.5) * 0.5 - 0.5;
+                let idx = py * w + px;
+                let (eb, er) = sample_joint_bilateral(&cb, &cr, &y_low, cw, cw, ch, cx_f, cy_f, y[idx]);
+                max_diff = max_diff.max((fast.cb[idx] - eb).abs());
+                max_diff = max_diff.max((fast.cr[idx] - er).abs());
+            }
+        }
+        assert!(max_diff < 0.05, "max LUT vs exp diff: {max_diff}");
+    }
 
     #[test]
     fn luma_guided_reduces_chroma_bleed_at_sharp_edge() {

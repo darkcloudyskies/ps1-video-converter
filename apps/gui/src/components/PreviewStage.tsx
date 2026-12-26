@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -8,7 +8,12 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { getFrameMetrics, renderAudioPreviewUrl, renderFrameRgba } from "../api";
+import {
+  getFrameMetrics,
+  renderAudioPreviewUrl,
+  renderFramePairRgba,
+  renderFrameRgba,
+} from "../api";
 import type {
   EnhanceSettings,
   FrameMetricsDto,
@@ -28,6 +33,35 @@ interface Props {
 type ViewMode = "split" | "enhanced" | "raw";
 type ZoomMode = "fit" | 1 | 2;
 
+interface FrameBuffers {
+  raw: Uint8ClampedArray<ArrayBuffer> | null;
+  enh: Uint8ClampedArray<ArrayBuffer> | null;
+}
+
+interface PendingFetchReq {
+  videoId: number;
+  frameIdx: number;
+  mode: ViewMode;
+  enhance: EnhanceSettings;
+}
+
+async function fetchFrame(
+  videoId: number,
+  idx: number,
+  mode: ViewMode,
+  enhance: EnhanceSettings
+): Promise<FrameBuffers> {
+  if (mode === "split") {
+    return renderFramePairRgba(videoId, idx, enhance);
+  }
+  if (mode === "raw") {
+    const raw = await renderFrameRgba(videoId, idx, "raw", enhance);
+    return { raw, enh: null };
+  }
+  const enh = await renderFrameRgba(videoId, idx, "enhanced", enhance);
+  return { raw: null, enh };
+}
+
 export function PreviewStage({ video, audio, enhance, speed, onOpenDisc }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const frameBoxRef = useRef<HTMLDivElement | null>(null);
@@ -45,11 +79,38 @@ export function PreviewStage({ video, audio, enhance, speed, onOpenDisc }: Props
 
   const rawBufRef = useRef<Uint8ClampedArray<ArrayBuffer> | null>(null);
   const enhBufRef = useRef<Uint8ClampedArray<ArrayBuffer> | null>(null);
+  const videoRef = useRef<VideoStreamDto | null>(video);
+  const enhanceRef = useRef<EnhanceSettings>(enhance);
+  const viewModeRef = useRef<ViewMode>(viewMode);
+  const frameIdxRef = useRef<number>(frameIdx);
+  const wipeRef = useRef<number>(wipe);
+  const playingRef = useRef<boolean>(playing);
 
+  const inFlightRef = useRef(false);
+  const pendingReqRef = useRef<PendingFetchReq | null>(null);
+
+  videoRef.current = video;
+  enhanceRef.current = enhance;
+  viewModeRef.current = viewMode;
+  frameIdxRef.current = frameIdx;
+  wipeRef.current = wipe;
+  playingRef.current = playing;
+
+  const baseFps =
+    video && video.duration_sec_2x > 0 && video.frame_count > 0
+      ? video.frame_count / video.duration_sec_2x
+      : 15;
+  const fps = speed === "1x" ? baseFps / 2 : baseFps;
+
+  // Reset stage state when switching videos
   useEffect(() => {
     setFrameIdx(0);
+    frameIdxRef.current = 0;
     setPlaying(false);
     setMetrics(null);
+    rawBufRef.current = null;
+    enhBufRef.current = null;
+    pendingReqRef.current = null;
   }, [video?.id]);
 
   // Manage audio preview object URL
@@ -75,93 +136,167 @@ export function PreviewStage({ video, audio, enhance, speed, onOpenDisc }: Props
     };
   }, [audio?.id]);
 
-  // Playback timer (~15 fps typical for PS1 STR)
-  useEffect(() => {
-    if (!playing || !video) return;
-    const ms = speed === "1x" ? 133 : 67;
-    const id = window.setInterval(() => {
-      setFrameIdx((prev) => {
-        if (prev + 1 >= video.frame_count) {
-          setPlaying(false);
-          return prev;
-        }
-        return prev + 1;
-      });
-    }, ms);
-    return () => window.clearInterval(id);
-  }, [playing, video, speed]);
-
-  // Draw helper
-  const drawComposite = () => {
+  // Draw helper (direct putImageData without allocating a temporary canvas)
+  const drawComposite = useCallback(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !video) return;
+    const curVideo = videoRef.current;
+    if (!canvas || !curVideo) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    const w = video.width;
-    const h = video.height;
+    const w = curVideo.width;
+    const h = curVideo.height;
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
     }
 
+    const mode = viewModeRef.current;
     const raw = rawBufRef.current;
     const enh = enhBufRef.current;
-    if (viewMode === "raw" && raw) {
+    if (mode === "raw" && raw) {
       ctx.putImageData(new ImageData(raw, w, h), 0, 0);
-    } else if (viewMode === "enhanced" && enh) {
+    } else if (mode === "enhanced" && enh) {
       ctx.putImageData(new ImageData(enh, w, h), 0, 0);
     } else if (enh && raw) {
-      const splitX = Math.max(0, Math.min(w, Math.round(w * wipe)));
+      const splitX = Math.max(0, Math.min(w, Math.round(w * wipeRef.current)));
       ctx.putImageData(new ImageData(enh, w, h), 0, 0);
       if (splitX > 0) {
-        const tmp = document.createElement("canvas");
-        tmp.width = w;
-        tmp.height = h;
-        const tctx = tmp.getContext("2d");
-        if (tctx) {
-          tctx.putImageData(new ImageData(raw, w, h), 0, 0);
-          ctx.drawImage(tmp, 0, 0, splitX, h, 0, 0, splitX, h);
-        }
+        ctx.putImageData(new ImageData(raw, w, h), 0, 0, 0, 0, splitX, h);
       }
     } else if (enh) {
       ctx.putImageData(new ImageData(enh, w, h), 0, 0);
     } else if (raw) {
       ctx.putImageData(new ImageData(raw, w, h), 0, 0);
     }
-  };
+  }, []);
 
-  // Fetch decoded frames when video, frameIdx, or enhance settings change
+  // Latest-wins single-in-flight coalescer for paused scrubbing / settings edits
+  const pumpPausedFetch = useCallback(() => {
+    if (inFlightRef.current) return;
+    const req = pendingReqRef.current;
+    if (!req) return;
+    pendingReqRef.current = null;
+    inFlightRef.current = true;
+
+    fetchFrame(req.videoId, req.frameIdx, req.mode, req.enhance)
+      .then((res) => {
+        if (playingRef.current) return;
+        if (videoRef.current?.id !== req.videoId) return;
+        // Skip applying stale results if a newer request is already waiting
+        if (pendingReqRef.current) return;
+        if (res.raw) rawBufRef.current = res.raw;
+        if (res.enh) enhBufRef.current = res.enh;
+        drawComposite();
+      })
+      .catch(() => {})
+      .finally(() => {
+        inFlightRef.current = false;
+        if (!playingRef.current && pendingReqRef.current) {
+          pumpPausedFetch();
+        }
+      });
+  }, [drawComposite]);
+
+  // Backpressure-driven prefetched playback loop
   useEffect(() => {
-    if (!video) return;
+    if (!playing || !video) return;
     let cancelled = false;
-    (async () => {
-      const needRaw = viewMode === "raw" || viewMode === "split";
-      const needEnh = viewMode === "enhanced" || viewMode === "split";
-      const [raw, enh] = await Promise.all([
-        needRaw ? renderFrameRgba(video.id, frameIdx, "raw", enhance) : Promise.resolve(null),
-        needEnh ? renderFrameRgba(video.id, frameIdx, "enhanced", enhance) : Promise.resolve(null),
-      ]);
-      if (cancelled) return;
-      if (raw) rawBufRef.current = raw;
-      if (enh) enhBufRef.current = enh;
-      drawComposite();
-    })().catch(() => {});
+    const activeVideo = video;
+    const curFps =
+      activeVideo.duration_sec_2x > 0 && activeVideo.frame_count > 0
+        ? (activeVideo.frame_count / activeVideo.duration_sec_2x) * (speed === "1x" ? 0.5 : 1)
+        : speed === "1x"
+          ? 7.5
+          : 15;
 
-    if (!playing) {
+    (async () => {
+      let cur = frameIdxRef.current;
+      if (cur >= activeVideo.frame_count - 1) {
+        cur = 0;
+      }
+      let playStartMs = performance.now();
+      let startFrame = cur;
+      let pending = fetchFrame(
+        activeVideo.id,
+        cur,
+        viewModeRef.current,
+        enhanceRef.current
+      );
+
+      while (!cancelled) {
+        const res = await pending;
+        if (cancelled) break;
+        if (res.raw) rawBufRef.current = res.raw;
+        if (res.enh) enhBufRef.current = res.enh;
+        frameIdxRef.current = cur;
+        setFrameIdx(cur);
+        drawComposite();
+
+        const next = cur + 1;
+        if (next >= activeVideo.frame_count) {
+          setPlaying(false);
+          break;
+        }
+
+        // Prefetch the next frame while waiting for its target presentation time
+        pending = fetchFrame(
+          activeVideo.id,
+          next,
+          viewModeRef.current,
+          enhanceRef.current
+        );
+
+        const targetMs = playStartMs + ((next - startFrame) * 1000) / curFps;
+        const waitMs = targetMs - performance.now();
+        if (waitMs > 1) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, waitMs));
+        } else if (waitMs < -250) {
+          playStartMs = performance.now();
+          startFrame = next;
+        }
+        cur = next;
+      }
+    })().catch(() => {
+      if (!cancelled) setPlaying(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [playing, video?.id, speed, drawComposite]);
+
+  // Fetch frame when paused (scrubbing, stepping, settings, or viewMode changes)
+  useEffect(() => {
+    if (!video || playingRef.current) return;
+    pendingReqRef.current = {
+      videoId: video.id,
+      frameIdx,
+      mode: viewMode,
+      enhance,
+    };
+    pumpPausedFetch();
+  }, [video?.id, frameIdx, enhance, viewMode, pumpPausedFetch]);
+
+  // Debounced frame quality metrics when paused
+  useEffect(() => {
+    if (!video || playing) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
       getFrameMetrics(video.id, frameIdx, enhance)
         .then((m) => {
           if (!cancelled) setMetrics(m);
         })
         .catch(() => {});
-    }
+    }, 150);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [video?.id, frameIdx, enhance, viewMode, playing]);
+  }, [video?.id, frameIdx, enhance, playing]);
 
   useEffect(() => {
     drawComposite();
-  }, [wipe, viewMode]);
+  }, [wipe, viewMode, drawComposite]);
 
   // Drag wipe handle
   useEffect(() => {
@@ -211,7 +346,7 @@ export function PreviewStage({ video, audio, enhance, speed, onOpenDisc }: Props
       ? ((metrics.blockiness_raw - metrics.blockiness_enh) / metrics.blockiness_raw) * 100
       : 0;
 
-  const curTimeSec = (frameIdx / (speed === "1x" ? 7.5 : 15));
+  const curTimeSec = fps > 0 ? frameIdx / fps : 0;
 
   return (
     <section className="stage">

@@ -79,7 +79,96 @@ pub fn dequantize_block(block: &MdecBlock, out: &mut [f64; 64]) {
     }
 }
 
+/// Exact IEEE `f64` separable even-odd butterfly 2D IDCT-II.
+/// Matches `cosine_matrix(IdctMode::Analytical)` to machine precision.
+pub fn idct_8x8_analytical(src: &[f64; 64], dst: &mut [f64; 64]) {
+    const C0: f64 = 0.35355339059327376220; // sqrt(1/8)
+    const A: f64 = 0.46193976625564337807; // 0.5 * cos(pi/8)
+    const B: f64 = 0.19134171618254488586; // 0.5 * cos(3*pi/8)
+    const D0: f64 = 0.49039264020161522456; // 0.5 * cos(pi/16)
+    const D1: f64 = 0.41573480615127261854; // 0.5 * cos(3*pi/16)
+    const D2: f64 = 0.27778511650980111237; // 0.5 * cos(5*pi/16)
+    const D3: f64 = 0.09754516100806413392; // 0.5 * cos(7*pi/16)
+
+    let mut tmp = [0.0f64; 64];
+
+    // Row-wise 1D IDCT
+    for v in 0..8 {
+        let r = v * 8;
+        let x0 = src[r];
+        let x1 = src[r + 1];
+        let x2 = src[r + 2];
+        let x3 = src[r + 3];
+        let x4 = src[r + 4];
+        let x5 = src[r + 5];
+        let x6 = src[r + 6];
+        let x7 = src[r + 7];
+
+        let t0 = C0 * (x0 + x4);
+        let t1 = C0 * (x0 - x4);
+        let t2 = A * x2 + B * x6;
+        let t3 = B * x2 - A * x6;
+        let e0 = t0 + t2;
+        let e1 = t1 + t3;
+        let e2 = t1 - t3;
+        let e3 = t0 - t2;
+
+        let o0 = D0 * x1 + D1 * x3 + D2 * x5 + D3 * x7;
+        let o1 = D1 * x1 - D3 * x3 - D0 * x5 - D2 * x7;
+        let o2 = D2 * x1 - D0 * x3 + D3 * x5 + D1 * x7;
+        let o3 = D3 * x1 - D2 * x3 + D1 * x5 - D0 * x7;
+
+        tmp[r] = e0 + o0;
+        tmp[r + 7] = e0 - o0;
+        tmp[r + 1] = e1 + o1;
+        tmp[r + 6] = e1 - o1;
+        tmp[r + 2] = e2 + o2;
+        tmp[r + 5] = e2 - o2;
+        tmp[r + 3] = e3 + o3;
+        tmp[r + 4] = e3 - o3;
+    }
+
+    // Column-wise 1D IDCT
+    for x in 0..8 {
+        let x0 = tmp[x];
+        let x1 = tmp[8 + x];
+        let x2 = tmp[16 + x];
+        let x3 = tmp[24 + x];
+        let x4 = tmp[32 + x];
+        let x5 = tmp[40 + x];
+        let x6 = tmp[48 + x];
+        let x7 = tmp[56 + x];
+
+        let t0 = C0 * (x0 + x4);
+        let t1 = C0 * (x0 - x4);
+        let t2 = A * x2 + B * x6;
+        let t3 = B * x2 - A * x6;
+        let e0 = t0 + t2;
+        let e1 = t1 + t3;
+        let e2 = t1 - t3;
+        let e3 = t0 - t2;
+
+        let o0 = D0 * x1 + D1 * x3 + D2 * x5 + D3 * x7;
+        let o1 = D1 * x1 - D3 * x3 - D0 * x5 - D2 * x7;
+        let o2 = D2 * x1 - D0 * x3 + D3 * x5 + D1 * x7;
+        let o3 = D3 * x1 - D2 * x3 + D1 * x5 - D0 * x7;
+
+        dst[x] = e0 + o0;
+        dst[56 + x] = e0 - o0;
+        dst[8 + x] = e1 + o1;
+        dst[48 + x] = e1 - o1;
+        dst[16 + x] = e2 + o2;
+        dst[40 + x] = e2 - o2;
+        dst[24 + x] = e3 + o3;
+        dst[32 + x] = e3 - o3;
+    }
+}
+
 pub fn idct_8x8(src: &[f64; 64], dst: &mut [f64; 64], mode: IdctMode) {
+    if mode == IdctMode::Analytical {
+        idct_8x8_analytical(src, dst);
+        return;
+    }
     let cos = cosine_matrix(mode);
     let mut tmp = [0.0f64; 64];
 
@@ -176,5 +265,51 @@ fn blit_block(
         for col in 0..8 {
             dst[d_off + col] = (src[s_off + col] + level_shift) as f32;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analytical_butterfly_matches_naive_cosine_matrix() {
+        let mut src = [0.0f64; 64];
+        for i in 0..64 {
+            src[i] = ((i as f64) * 2.3 + 0.7).sin() * 150.0;
+        }
+
+        let mut fast = [0.0f64; 64];
+        idct_8x8_analytical(&src, &mut fast);
+
+        let cos = cosine_matrix(IdctMode::Analytical);
+        let mut tmp = [0.0f64; 64];
+        for v in 0..8 {
+            let v8 = v * 8;
+            for x in 0..8 {
+                let mut sum = 0.0;
+                for u in 0..8 {
+                    sum += src[v8 + u] * cos[u * 8 + x];
+                }
+                tmp[v8 + x] = sum;
+            }
+        }
+        let mut naive = [0.0f64; 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                let mut sum = 0.0;
+                for v in 0..8 {
+                    sum += tmp[v * 8 + x] * cos[v * 8 + y];
+                }
+                naive[y * 8 + x] = sum;
+            }
+        }
+
+        let max_err = fast
+            .iter()
+            .zip(naive.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_err < 1e-12, "max IDCT error vs naive: {max_err}");
     }
 }

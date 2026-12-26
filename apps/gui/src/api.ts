@@ -30,6 +30,27 @@ export async function renderFrameRgba(
   return new Uint8ClampedArray(buf);
 }
 
+export async function renderFramePairRgba(
+  videoId: number,
+  frameIdx: number,
+  enhance: EnhanceSettings
+): Promise<{
+  raw: Uint8ClampedArray<ArrayBuffer>;
+  enh: Uint8ClampedArray<ArrayBuffer>;
+}> {
+  const buf = await invoke<ArrayBuffer>("render_frame_rgba", {
+    videoId,
+    frameIdx,
+    mode: "both",
+    enhance,
+  });
+  const half = buf.byteLength / 2;
+  return {
+    raw: new Uint8ClampedArray(buf, 0, half),
+    enh: new Uint8ClampedArray(buf, half, half),
+  };
+}
+
 export function getFrameMetrics(
   videoId: number,
   frameIdx: number,

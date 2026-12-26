@@ -1,7 +1,5 @@
 use psx_mdec::idct::{PSX_DEFAULT_QUANT_MATRIX, dequantize_block, idct_8x8};
 use psx_mdec::{DecodedMdecFrame, IdctMode, MdecBlock, YCbCrFrame};
-use std::f64::consts::PI;
-use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeblockStrength {
@@ -34,52 +32,88 @@ impl DeblockStrength {
     }
 }
 
-fn analytical_cosine() -> &'static [f64; 64] {
-    static COS: OnceLock<[f64; 64]> = OnceLock::new();
-    COS.get_or_init(|| {
-        let mut m = [0.0f64; 64];
-        for u in 0..8 {
-            let c = if u == 0 {
-                (1.0f64 / 8.0).sqrt()
-            } else {
-                (2.0f64 / 8.0).sqrt()
-            };
-            for x in 0..8 {
-                m[u * 8 + x] = c * (((2 * x + 1) * u) as f64 * PI / 16.0).cos();
-            }
-        }
-        m
-    })
-}
-
-/// Forward 2D DCT-II matching `psx_mdec::idct::idct_8x8` in `IdctMode::Analytical`.
+/// Forward 2D DCT-II matching `psx_mdec::idct::idct_8x8` in `IdctMode::Analytical`,
+/// implemented as a separable even-odd butterfly transform.
 pub fn dct_8x8(src: &[f64; 64], dst: &mut [f64; 64]) {
-    let cos = analytical_cosine();
+    const C0: f64 = 0.35355339059327376220; // sqrt(1/8)
+    const A: f64 = 0.46193976625564337807; // 0.5 * cos(pi/8)
+    const B: f64 = 0.19134171618254488586; // 0.5 * cos(3*pi/8)
+    const D0: f64 = 0.49039264020161522456; // 0.5 * cos(pi/16)
+    const D1: f64 = 0.41573480615127261854; // 0.5 * cos(3*pi/16)
+    const D2: f64 = 0.27778511650980111237; // 0.5 * cos(5*pi/16)
+    const D3: f64 = 0.09754516100806413392; // 0.5 * cos(7*pi/16)
+
     let mut tmp = [0.0f64; 64];
 
-    // Row-wise 1D DCT: tmp[y][u] = sum_x src[y][x] * cos[u][x]
+    // Row-wise 1D forward DCT-II
     for y in 0..8 {
-        let y8 = y * 8;
-        for u in 0..8 {
-            let u8_ = u * 8;
-            let mut sum = 0.0;
-            for x in 0..8 {
-                sum += src[y8 + x] * cos[u8_ + x];
-            }
-            tmp[y8 + u] = sum;
-        }
+        let r = y * 8;
+        let s0 = src[r];
+        let s1 = src[r + 1];
+        let s2 = src[r + 2];
+        let s3 = src[r + 3];
+        let s4 = src[r + 4];
+        let s5 = src[r + 5];
+        let s6 = src[r + 6];
+        let s7 = src[r + 7];
+
+        let e0 = s0 + s7;
+        let e1 = s1 + s6;
+        let e2 = s2 + s5;
+        let e3 = s3 + s4;
+        let o0 = s0 - s7;
+        let o1 = s1 - s6;
+        let o2 = s2 - s5;
+        let o3 = s3 - s4;
+
+        let p0 = e0 + e3;
+        let p1 = e1 + e2;
+        let m0 = e0 - e3;
+        let m1 = e1 - e2;
+
+        tmp[r] = C0 * (p0 + p1);
+        tmp[r + 4] = C0 * (p0 - p1);
+        tmp[r + 2] = A * m0 + B * m1;
+        tmp[r + 6] = B * m0 - A * m1;
+        tmp[r + 1] = D0 * o0 + D1 * o1 + D2 * o2 + D3 * o3;
+        tmp[r + 3] = D1 * o0 - D3 * o1 - D0 * o2 - D2 * o3;
+        tmp[r + 5] = D2 * o0 - D0 * o1 + D3 * o2 + D1 * o3;
+        tmp[r + 7] = D3 * o0 - D2 * o1 + D1 * o2 - D0 * o3;
     }
 
-    // Column-wise 1D DCT: dst[v][u] = sum_y tmp[y][u] * cos[v][y]
-    for v in 0..8 {
-        let v8 = v * 8;
-        for u in 0..8 {
-            let mut sum = 0.0;
-            for y in 0..8 {
-                sum += tmp[y * 8 + u] * cos[v8 + y];
-            }
-            dst[v8 + u] = sum;
-        }
+    // Column-wise 1D forward DCT-II
+    for u in 0..8 {
+        let s0 = tmp[u];
+        let s1 = tmp[8 + u];
+        let s2 = tmp[16 + u];
+        let s3 = tmp[24 + u];
+        let s4 = tmp[32 + u];
+        let s5 = tmp[40 + u];
+        let s6 = tmp[48 + u];
+        let s7 = tmp[56 + u];
+
+        let e0 = s0 + s7;
+        let e1 = s1 + s6;
+        let e2 = s2 + s5;
+        let e3 = s3 + s4;
+        let o0 = s0 - s7;
+        let o1 = s1 - s6;
+        let o2 = s2 - s5;
+        let o3 = s3 - s4;
+
+        let p0 = e0 + e3;
+        let p1 = e1 + e2;
+        let m0 = e0 - e3;
+        let m1 = e1 - e2;
+
+        dst[u] = C0 * (p0 + p1);
+        dst[32 + u] = C0 * (p0 - p1);
+        dst[16 + u] = A * m0 + B * m1;
+        dst[48 + u] = B * m0 - A * m1;
+        dst[8 + u] = D0 * o0 + D1 * o1 + D2 * o2 + D3 * o3;
+        dst[24 + u] = D1 * o0 - D3 * o1 - D0 * o2 - D2 * o3;
+        dst[40 + u] = D2 * o0 - D0 * o1 + D3 * o2 + D1 * o3;
+        dst[56 + u] = D3 * o0 - D2 * o1 + D1 * o2 - D0 * o3;
     }
 }
 
@@ -153,6 +187,17 @@ fn deblock_plane(
     let mut out_patch = [0.0f64; 64];
     let mut dequant = [0.0f64; 64];
 
+    let mut pocs_step = [0.0f64; 64];
+    let mut thresh_base = [0.0f64; 64];
+    for i in 0..64 {
+        let s = PSX_DEFAULT_QUANT_MATRIX[i] as f64 / 8.0;
+        pocs_step[i] = s;
+        thresh_base[i] = strength * 0.55 * s;
+    }
+
+    let w_i = width as isize;
+    let h_i = height as isize;
+
     for _pass in 0..passes {
         acc.fill(0.0);
         counts.fill(0);
@@ -165,12 +210,12 @@ fn deblock_plane(
 
             for by in by_start..by_end {
                 let y0 = by * 8 - dy;
-                if y0 + 8 <= 0 || y0 >= height as isize {
+                if y0 + 8 <= 0 || y0 >= h_i {
                     continue;
                 }
                 for bx in bx_start..bx_end {
                     let x0 = bx * 8 - dx;
-                    if x0 + 8 <= 0 || x0 >= width as isize {
+                    if x0 + 8 <= 0 || x0 >= w_i {
                         continue;
                     }
 
@@ -189,42 +234,72 @@ fn deblock_plane(
                     }
                     let local_q = (q_sum / q_cnt.max(1.0)).max(1.0);
 
-                    for r in 0..8isize {
-                        let py = (y0 + r).clamp(0, height as isize - 1) as usize;
-                        for c in 0..8isize {
-                            let px = (x0 + c).clamp(0, width as isize - 1) as usize;
-                            patch[(r * 8 + c) as usize] = plane[py * width + px] as f64;
+                    let interior = x0 >= 0 && x0 + 8 <= w_i && y0 >= 0 && y0 + 8 <= h_i;
+                    if interior {
+                        let ux0 = x0 as usize;
+                        let uy0 = y0 as usize;
+                        for r in 0..8 {
+                            let row_off = (uy0 + r) * width + ux0;
+                            let p_off = r * 8;
+                            for c in 0..8 {
+                                patch[p_off + c] = plane[row_off + c] as f64;
+                            }
+                        }
+                    } else {
+                        for r in 0..8isize {
+                            let py = (y0 + r).clamp(0, h_i - 1) as usize;
+                            let row_off = py * width;
+                            let p_off = (r * 8) as usize;
+                            for c in 0..8isize {
+                                let px = (x0 + c).clamp(0, w_i - 1) as usize;
+                                patch[p_off + c as usize] = plane[row_off + px] as f64;
+                            }
                         }
                     }
 
                     dct_8x8(&patch, &mut coeffs);
                     // Non-negative garrote shrinkage on AC coefficients only.
                     for i in 1..64 {
-                        let step = PSX_DEFAULT_QUANT_MATRIX[i] as f64 * local_q / 8.0;
-                        let t = strength * step * 0.55;
+                        let t = thresh_base[i] * local_q;
                         let c = coeffs[i];
                         coeffs[i] = if c.abs() <= t {
                             0.0
                         } else {
-                            c * (1.0 - (t / c) * (t / c))
+                            let ratio = t / c;
+                            c * (1.0 - ratio * ratio)
                         };
                     }
                     idct_8x8(&coeffs, &mut out_patch, IdctMode::Analytical);
 
-                    for r in 0..8isize {
-                        let py = y0 + r;
-                        if py < 0 || py >= height as isize {
-                            continue;
+                    if interior {
+                        let ux0 = x0 as usize;
+                        let uy0 = y0 as usize;
+                        for r in 0..8 {
+                            let row_off = (uy0 + r) * width + ux0;
+                            let p_off = r * 8;
+                            for c in 0..8 {
+                                let idx = row_off + c;
+                                acc[idx] += out_patch[p_off + c];
+                                counts[idx] += 1;
+                            }
                         }
-                        let row_off = py as usize * width;
-                        for c in 0..8isize {
-                            let px = x0 + c;
-                            if px < 0 || px >= width as isize {
+                    } else {
+                        for r in 0..8isize {
+                            let py = y0 + r;
+                            if py < 0 || py >= h_i {
                                 continue;
                             }
-                            let idx = row_off + px as usize;
-                            acc[idx] += out_patch[(r * 8 + c) as usize];
-                            counts[idx] += 1;
+                            let row_off = py as usize * width;
+                            let p_off = (r * 8) as usize;
+                            for c in 0..8isize {
+                                let px = x0 + c;
+                                if px < 0 || px >= w_i {
+                                    continue;
+                                }
+                                let idx = row_off + px as usize;
+                                acc[idx] += out_patch[p_off + c as usize];
+                                counts[idx] += 1;
+                            }
                         }
                     }
                 }
@@ -245,8 +320,9 @@ fn deblock_plane(
 
                 for r in 0..8 {
                     let row_off = (by * 8 + r) * width + bx * 8;
+                    let p_off = r * 8;
                     for c in 0..8 {
-                        patch[r * 8 + c] = plane[row_off + c] as f64;
+                        patch[p_off + c] = plane[row_off + c] as f64;
                     }
                 }
 
@@ -254,7 +330,7 @@ fn deblock_plane(
                 let qs = block.qscale.max(1) as f64;
                 coeffs[0] = coeffs[0].clamp(dequant[0] - 1.0, dequant[0] + 1.0);
                 for i in 1..64 {
-                    let step = PSX_DEFAULT_QUANT_MATRIX[i] as f64 * qs / 8.0;
+                    let step = pocs_step[i] * qs;
                     let bound = if block.coeffs[i] == 0 {
                         0.75 * step
                     } else {
@@ -266,8 +342,9 @@ fn deblock_plane(
 
                 for r in 0..8 {
                     let row_off = (by * 8 + r) * width + bx * 8;
+                    let p_off = r * 8;
                     for c in 0..8 {
-                        plane[row_off + c] = out_patch[r * 8 + c] as f32;
+                        plane[row_off + c] = out_patch[p_off + c] as f32;
                     }
                 }
             }
@@ -330,6 +407,57 @@ mod tests {
     use super::*;
     use crate::metrics::blockiness_index;
     use psx_mdec::{MdecMacroblock, idct_frame};
+
+    #[test]
+    fn dct_butterfly_matches_naive_cosine_formula() {
+        use std::f64::consts::PI;
+
+        let mut src = [0.0f64; 64];
+        for i in 0..64 {
+            src[i] = ((i as f64) * 1.9 - 0.4).cos() * 110.0;
+        }
+        let mut fast = [0.0f64; 64];
+        dct_8x8(&src, &mut fast);
+
+        let mut cos = [0.0f64; 64];
+        for u in 0..8 {
+            let c = if u == 0 {
+                (1.0f64 / 8.0).sqrt()
+            } else {
+                (2.0f64 / 8.0).sqrt()
+            };
+            for x in 0..8 {
+                cos[u * 8 + x] = c * (((2 * x + 1) * u) as f64 * PI / 16.0).cos();
+            }
+        }
+        let mut tmp = [0.0f64; 64];
+        for y in 0..8 {
+            for u in 0..8 {
+                let mut sum = 0.0;
+                for x in 0..8 {
+                    sum += src[y * 8 + x] * cos[u * 8 + x];
+                }
+                tmp[y * 8 + u] = sum;
+            }
+        }
+        let mut naive = [0.0f64; 64];
+        for v in 0..8 {
+            for u in 0..8 {
+                let mut sum = 0.0;
+                for y in 0..8 {
+                    sum += tmp[y * 8 + u] * cos[v * 8 + y];
+                }
+                naive[v * 8 + u] = sum;
+            }
+        }
+
+        let max_err = fast
+            .iter()
+            .zip(naive.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_err < 1e-12, "max DCT error vs naive: {max_err}");
+    }
 
     #[test]
     fn dct_idct_roundtrip_is_exact() {
