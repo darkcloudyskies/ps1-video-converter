@@ -1,0 +1,11 @@
+[package]
+name = "psx-enhance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+rubato.workspace = true
+psx-mdec.workspace = true
+psx-adpcm.workspace = true

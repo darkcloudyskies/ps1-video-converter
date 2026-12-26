@@ -1,0 +1,11 @@
+[package]
+name = "psx-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+psx-disc.workspace = true
+psx-adpcm.workspace = true

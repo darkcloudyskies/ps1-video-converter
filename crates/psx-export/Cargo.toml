@@ -1,0 +1,14 @@
+[package]
+name = "psx-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+png.workspace = true
+psx-disc.workspace = true
+psx-mdec.workspace = true
+psx-adpcm.workspace = true
+psx-enhance.workspace = true
+psx-index.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "psx-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "psx-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+psx-disc.workspace = true
+psx-mdec.workspace = true
+psx-adpcm.workspace = true
+psx-enhance.workspace = true
+psx-index.workspace = true
+psx-export.workspace = true
